@@ -2,24 +2,25 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { consultarLink } from './dados/gerenciador.js';
-import { entregarPergunta } from './dados/ponte.js';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORTA = process.env.PORT || 3000;
+const SECRET = process.env.NGL_BOT_SECRET;
 
 const LIMITE = 10;
 const JANELA = 10 * 60 * 1000;
 const MAX_BODY = 2048;
+
+const links = new Map();
+const fila = [];
+const limites = new Map();
 
 const tipos = {
     '.html': 'text/html; charset=utf-8',
     '.css': 'text/css; charset=utf-8',
     '.js': 'application/javascript; charset=utf-8'
 };
-
-// Controle temporário por link. Nenhum IP ou remetente é armazenado.
-const limites = new Map();
 
 function responder(res, status, dados) {
     res.writeHead(status, {
@@ -29,28 +30,16 @@ function responder(res, status, dados) {
     res.end(JSON.stringify(dados));
 }
 
-function verificarLimite(token) {
-    const agora = Date.now();
-    let envios = limites.get(token) || [];
+function autorizado(req) {
+    if (!SECRET) return false;
 
-    envios = envios.filter(tempo => agora - tempo < JANELA);
+    const recebido = req.headers.authorization || '';
+    const esperado = `Bearer ${SECRET}`;
 
-    if (envios.length >= LIMITE) {
-        limites.set(token, envios);
-        return false;
-    }
+    const a = Buffer.from(recebido);
+    const b = Buffer.from(esperado);
 
-    return true;
-}
-
-function registrarEnvio(token) {
-    const agora = Date.now();
-    const envios = limites.get(token) || [];
-
-    limites.set(token, [
-        ...envios.filter(tempo => agora - tempo < JANELA),
-        agora
-    ]);
+    return a.length === b.length && timingSafeEqual(a, b);
 }
 
 function receberJSON(req) {
@@ -62,7 +51,7 @@ function receberJSON(req) {
             tamanho += parte.length;
 
             if (tamanho > MAX_BODY) {
-                reject(new Error('Mensagem muito grande.'));
+                reject(new Error('Corpo muito grande.'));
                 req.destroy();
                 return;
             }
@@ -74,12 +63,26 @@ function receberJSON(req) {
             try {
                 resolve(JSON.parse(corpo));
             } catch {
-                reject(new Error('Dados inválidos.'));
+                reject(new Error('JSON inválido.'));
             }
         });
 
         req.on('error', reject);
     });
+}
+
+function verificarLimite(token) {
+    const agora = Date.now();
+    const envios = (limites.get(token) || [])
+        .filter(t => agora - t < JANELA);
+
+    if (envios.length >= LIMITE) {
+        limites.set(token, envios);
+        return false;
+    }
+
+    limites.set(token, [...envios, agora]);
+    return true;
 }
 
 const servidor = http.createServer(async (req, res) => {
@@ -92,6 +95,108 @@ const servidor = http.createServer(async (req, res) => {
         });
     }
 
+    // Rotas exclusivas do SILVA-BOT.
+    if (rota.pathname.startsWith('/api/bot/')) {
+        if (!autorizado(req)) {
+            return responder(res, 401, { erro: 'Não autorizado.' });
+        }
+
+        if (req.method === 'POST' && rota.pathname === '/api/bot/registrar-link') {
+            let dados;
+
+            try {
+                dados = await receberJSON(req);
+            } catch {
+                return responder(res, 400, { erro: 'Dados inválidos.' });
+            }
+
+            const { token, grupo, expiraEm, duracaoHoras } = dados || {};
+
+            if (
+                typeof token !== 'string' ||
+                !/^[a-f0-9]{48}$/.test(token) ||
+                typeof grupo !== 'string' ||
+                !grupo.endsWith('@g.us') ||
+                !Number.isFinite(expiraEm) ||
+                expiraEm <= Date.now() ||
+                ![1, 3, 5].includes(Number(duracaoHoras))
+            ) {
+                return responder(res, 400, { erro: 'Registro inválido.' });
+            }
+
+            links.set(token, {
+                grupo,
+                expiraEm,
+                duracaoHoras: Number(duracaoHoras)
+            });
+
+            return responder(res, 200, { sucesso: true });
+        }
+
+        if (req.method === 'GET' && rota.pathname === '/api/bot/proxima') {
+            const agora = Date.now();
+
+            const pergunta = fila.find(item =>
+                !item.confirmada && item.reservadoAte <= agora
+            );
+
+            if (!pergunta) {
+                return responder(res, 200, { pergunta: null });
+            }
+
+            pergunta.reservadoAte = agora + 30000;
+
+            return responder(res, 200, {
+                pergunta: {
+                    id: pergunta.id,
+                    grupo: pergunta.grupo,
+                    mensagem: pergunta.mensagem
+                }
+            });
+        }
+
+        if (req.method === 'POST' && rota.pathname === '/api/bot/confirmar') {
+            let dados;
+
+            try {
+                dados = await receberJSON(req);
+            } catch {
+                return responder(res, 400, { erro: 'Dados inválidos.' });
+            }
+
+            const pergunta = fila.find(item => item.id === dados?.id);
+
+            if (!pergunta) {
+                return responder(res, 404, { erro: 'Pergunta não encontrada.' });
+            }
+
+            pergunta.confirmada = true;
+
+            return responder(res, 200, { sucesso: true });
+        }
+
+        if (req.method === 'POST' && rota.pathname === '/api/bot/liberar') {
+            let dados;
+
+            try {
+                dados = await receberJSON(req);
+            } catch {
+                return responder(res, 400, { erro: 'Dados inválidos.' });
+            }
+
+            const pergunta = fila.find(item => item.id === dados?.id);
+
+            if (pergunta && !pergunta.confirmada) {
+                pergunta.reservadoAte = 0;
+            }
+
+            return responder(res, 200, { sucesso: true });
+        }
+
+        return responder(res, 404, { erro: 'Rota não encontrada.' });
+    }
+
+    // Recebimento público das perguntas.
     if (req.method === 'POST' && rota.pathname === '/api/perguntas') {
         if (!req.headers['content-type']?.includes('application/json')) {
             return responder(res, 415, { erro: 'Formato inválido.' });
@@ -110,42 +215,38 @@ const servidor = http.createServer(async (req, res) => {
             ? dados.mensagem.trim()
             : '';
 
-        if (
-            typeof token !== 'string' ||
-            !/^[a-f0-9]{48}$/.test(token)
-        ) {
+        if (typeof token !== 'string' || !/^[a-f0-9]{48}$/.test(token)) {
             return responder(res, 400, { erro: 'Link inválido.' });
         }
 
         if (!mensagem || mensagem.length > 500) {
-            return responder(res, 400, { erro: 'A mensagem deve ter entre 1 e 500 caracteres.' });
+            return responder(res, 400, { erro: 'Mensagem inválida.' });
         }
 
-        const link = consultarLink(token);
+        const link = links.get(token);
 
-        if (!link) {
+        if (!link || link.expiraEm <= Date.now()) {
+            links.delete(token);
             return responder(res, 410, { erro: 'Este link expirou ou não existe.' });
         }
 
         if (!verificarLimite(token)) {
-            return responder(res, 429, {
-                erro: 'Limite de 10 mensagens por link atingido. Tente novamente em até 10 minutos.'
-            });
+            return responder(res, 429, { erro: 'Limite de mensagens atingido. Tente novamente mais tarde.' });
         }
 
-        try {
-            await entregarPergunta(link.grupo, mensagem);
-            registrarEnvio(token);
+        fila.push({
+            id: randomUUID(),
+            grupo: link.grupo,
+            mensagem,
+            criadoEm: Date.now(),
+            reservadoAte: 0,
+            confirmada: false
+        });
 
-            return responder(res, 200, {
-                sucesso: true,
-                mensagem: 'Pergunta enviada!'
-            });
-        } catch {
-            return responder(res, 503, {
-                erro: 'Sistema temporariamente indisponível. Tente novamente.'
-            });
-        }
+        return responder(res, 200, {
+            sucesso: true,
+            mensagem: 'Pergunta enviada!'
+        });
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -184,19 +285,26 @@ const servidor = http.createServer(async (req, res) => {
     });
 });
 
-// Limpa os registros temporários de limite a cada minuto.
-const limpeza = setInterval(() => {
+// Limpeza de links, fila e limites.
+setInterval(() => {
     const agora = Date.now();
+
+    for (const [token, link] of links) {
+        if (link.expiraEm <= agora) links.delete(token);
+    }
+
+    for (let i = fila.length - 1; i >= 0; i--) {
+        if (fila[i].confirmada || agora - fila[i].criadoEm > 24 * 60 * 60 * 1000) {
+            fila.splice(i, 1);
+        }
+    }
 
     for (const [token, envios] of limites) {
         const recentes = envios.filter(t => agora - t < JANELA);
-
         if (recentes.length) limites.set(token, recentes);
         else limites.delete(token);
     }
-}, 60 * 1000);
-
-limpeza.unref();
+}, 60 * 1000).unref();
 
 servidor.listen(PORTA, '0.0.0.0', () => {
     console.log(`🕷️ SILVA' NGL online na porta ${PORTA}`);
