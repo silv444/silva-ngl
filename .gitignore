@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+node_modules/
+dados/links.json
+dados/links.json.tmp
+*.log
+BACKUP-RETOMADA.md
