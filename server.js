@@ -149,6 +149,7 @@ const servidor = http.createServer(async (req, res) => {
             return responder(res, 200, {
                 pergunta: {
                     id: pergunta.id,
+                    token: pergunta.token,
                     grupo: pergunta.grupo,
                     mensagem: pergunta.mensagem
                 }
@@ -236,6 +237,7 @@ const servidor = http.createServer(async (req, res) => {
 
         fila.push({
             id: randomUUID(),
+            token,
             grupo: link.grupo,
             mensagem,
             criadoEm: Date.now(),
